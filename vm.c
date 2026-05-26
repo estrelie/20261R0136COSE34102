@@ -318,10 +318,10 @@ copyuvm(pde_t *pgdir, uint sz)
   pde_t *d;
   pte_t *pte;
   uint pa, i, flags;
-  char *mem;
 
   if((d = setupkvm()) == 0)
     return 0;
+
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walkpgdir(pgdir, (void *) i, 0)) == 0)
       panic("copyuvm: pte should exist");
@@ -329,14 +329,16 @@ copyuvm(pde_t *pgdir, uint sz)
       panic("copyuvm: page not present");
     pa = PTE_ADDR(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto bad;
-    memmove(mem, (char*)P2V(pa), PGSIZE);
-    if(mappages(d, (void*)i, PGSIZE, V2P(mem), flags) < 0) {
-      kfree(mem);
+    flags &= ~PTE_W;
+    *pte = pa | flags | PTE_P;
+    inc_refcount(pa);
+    
+    if(mappages(d, (void*)i, PGSIZE, pa, flags) < 0){ 
       goto bad;
     }
   }
+  
+  lcr3(V2P(pgdir));
   return d;
 
 bad:
@@ -360,8 +362,9 @@ uva2ka(pde_t *pgdir, char *uva)
 }
 
 // Copy len bytes from p to user address va in page table pgdir.
-// Most useful when pgdir is not the current page table.
+// Most useful when pgdir is not the current page table./
 // uva2ka ensures this only works for PTE_U pages.
+
 int
 copyout(pde_t *pgdir, uint va, void *p, uint len)
 {
@@ -394,7 +397,40 @@ page_fault(void)
     return;
   }
   
-  return;
+  struct proc *curproc = myproc();
+  pte_t *pte;
+  uint pa;
+  uint flags;
+  char *mem;
+
+  pte = walkpgdir(curproc->pgdir, (void*)va, 0);
+
+  if(pte == 0) {
+    panic("page_fault: invalid pte");
+  }
+  if(!(*pte & PTE_P)) {
+    panic("page_fault: invalid pte");
+  }
+
+  pa = PTE_ADDR(*pte);
+  flags = PTE_FLAGS(*pte);
+
+  if(get_refcount(pa) > 1) {
+    if((mem = kalloc()) == 0) {
+      panic("page_fault: out of memory");
+    }
+    memmove(mem, (char*)P2V(pa), PGSIZE);
+    dec_refcount(pa);
+    
+    flags = flags | PTE_W;
+    *pte = V2P(mem) | flags | PTE_P;
+
+  } else if(get_refcount(pa) == 1) {
+    flags = flags | PTE_W;
+    *pte = pa | flags | PTE_P;
+  }
+
+  lcr3(V2P(curproc->pgdir));
 }
 
 //PAGEBREAK!
